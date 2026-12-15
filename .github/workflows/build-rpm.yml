@@ -1,0 +1,85 @@
+name: Build RPMs (RHEL 9.6)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: 'Specific folder inside app_sources/ to build (leave blank for all)'
+        required: false
+        default: ''
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find-specs.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Find RPM spec files
+        id: find-specs
+        run: |
+          TARGET="${{ github.event.inputs.package }}"
+          if [ -n "$TARGET" ]; then
+            SPECS=$(find "app_sources/$TARGET" -maxdepth 1 -type f -name "*.spec" | sort | jq -R -s -c 'split("\n")[:-1]')
+          else
+            SPECS=$(find app_sources -maxdepth 2 -type f -name "*.spec" | sort | jq -R -s -c 'split("\n")[:-1]')
+          fi
+          echo "Found specs: $SPECS"
+          echo "matrix=$SPECS" >> "$GITHUB_OUTPUT"
+
+  build-rpm:
+    needs: discover
+    if: ${{ needs.discover.outputs.matrix != '[]' }}
+    runs-on: ubuntu-latest
+    container:
+      image: registry.access.redhat.com/ubi9/ubi:9.6
+    strategy:
+      fail-fast: false
+      matrix:
+        spec: ${{ fromJson(needs.discover.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install RPM build tools
+        run: dnf install -y rpm-build tar gzip
+
+      - name: Build RPM
+        run: |
+          SPEC_PATH="${{ matrix.spec }}"
+          PKG_DIR=$(dirname "$SPEC_PATH")
+          SPEC_FILE=$(basename "$SPEC_PATH")
+
+          PKG_NAME=$(rpmspec -q --srpm --qf "%{NAME}" "$SPEC_PATH")
+          PKG_VER=$(rpmspec -q --srpm --qf "%{VERSION}" "$SPEC_PATH")
+
+          mkdir -p "$PWD/rpmbuild"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cp "$SPEC_PATH" "$PWD/rpmbuild/SPECS/"
+          cp -a "$PKG_DIR"/. "$PWD/rpmbuild/SOURCES/"
+
+          TARBALL="${PKG_NAME}-${PKG_VER}.tar.gz"
+          if [ ! -f "$PWD/rpmbuild/SOURCES/$TARBALL" ]; then
+            tar -czf "$PWD/rpmbuild/SOURCES/$TARBALL" \
+              --transform "s,^\.,${PKG_NAME}-${PKG_VER}," \
+              -C "$PKG_DIR" .
+          fi
+
+          rpmbuild -bb \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "dist .el9" \
+            "$PWD/rpmbuild/SPECS/$SPEC_FILE"
+
+          echo "PKG_NAME=$PKG_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rhel96-rpm-${{ env.PKG_NAME }}
+          retention-days: 7
+          path: rpmbuild/RPMS/**/*.rpm
