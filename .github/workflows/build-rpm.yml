@@ -2,14 +2,22 @@ name: Build RPMs (RHEL 9.6)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ rpm-build ]
   pull_request:
   workflow_dispatch:
     inputs:
-      package:
-        description: 'Specific folder inside app_sources/ to build (leave blank for all)'
-        required: false
-        default: ''
+      build_all:
+        description: 'Build ALL packages (ignores individual checkboxes)'
+        type: boolean
+        default: false
+      hello-world:
+        description: 'Build hello-world'
+        type: boolean
+        default: false
+      sys-info:
+        description: 'Build sys-info'
+        type: boolean
+        default: false
 
 jobs:
   discover:
@@ -19,16 +27,52 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Find RPM spec files
         id: find-specs
+        env:
+          INPUTS_JSON: ${{ toJson(inputs) }}
         run: |
-          TARGET="${{ github.event.inputs.package }}"
-          if [ -n "$TARGET" ]; then
-            SPECS=$(find "app_sources/$TARGET" -maxdepth 1 -type f -name "*.spec" | sort | jq -R -s -c 'split("\n")[:-1]')
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.build_all }}" = "true" ]; then
+              SPECS=$(find packages -maxdepth 2 -type f -name "*.spec" | sort | jq -R -s -c 'split("\n")[:-1]')
+            else
+              # Pull every checkbox key whose value is true (excluding build_all)
+              SELECTED=$(echo "$INPUTS_JSON" | jq -r 'to_entries[] | select(.key != "build_all" and .value == true) | .key')
+              SPECS=$(
+                for dir in $SELECTED; do
+                  [ -d "packages/$dir" ] && find "packages/$dir" -maxdepth 1 -type f -name "*.spec"
+                done | sort -u | jq -R -s -c 'split("\n")[:-1]'
+              )
+            fi
           else
-            SPECS=$(find app_sources -maxdepth 2 -type f -name "*.spec" | sort | jq -R -s -c 'split("\n")[:-1]')
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              DIFF_RANGE="origin/${{ github.base_ref }}...HEAD"
+            else
+              BEFORE="${{ github.event.before }}"
+              if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                DIFF_RANGE="${BEFORE}..HEAD"
+              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                DIFF_RANGE="HEAD~1..HEAD"
+              else
+                DIFF_RANGE=""
+              fi
+            fi
+
+            if [ -n "$DIFF_RANGE" ]; then
+              CHANGED_DIRS=$(git diff --name-only "$DIFF_RANGE" -- packages/ | cut -d/ -f1-2 | sort -u)
+              SPECS=$(
+                for dir in $CHANGED_DIRS; do
+                  [ -d "$dir" ] && find "$dir" -maxdepth 1 -type f -name "*.spec"
+                done | sort -u | jq -R -s -c 'split("\n")[:-1]'
+              )
+            else
+              SPECS=$(find packages -maxdepth 2 -type f -name "*.spec" | sort | jq -R -s -c 'split("\n")[:-1]')
+            fi
           fi
+
           echo "Found specs: $SPECS"
           echo "matrix=$SPECS" >> "$GITHUB_OUTPUT"
 
@@ -83,3 +127,4 @@ jobs:
           name: rhel96-rpm-${{ env.PKG_NAME }}
           retention-days: 7
           path: rpmbuild/RPMS/**/*.rpm
+          archive: false
